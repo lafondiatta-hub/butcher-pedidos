@@ -1,5 +1,7 @@
 // ============================================================
-// THE BUTCHER — Google Apps Script v5
+// THE BUTCHER — Google Apps Script v5.3
+//
+// v5.3: cobros → col O = método (lista de la planilla), col P = quién cobró.
 //
 // NOVEDADES v5 (sobre v4):
 //   - 'editarPedido'   → reescribe una fila existente en Sales
@@ -29,6 +31,58 @@ var HOJA_DETALLE = 'Detalle pedido';
 // ID del Sheet ACTIVO ("[The Butcher] Sales 2026"). El script v5 ya no usa
 // getActiveSpreadsheet() porque está bound al sheet VIEJO. Apunta acá.
 var SPREADSHEET_ID = '1sW7PVDAMaJQ56MoMEQXW-r4gLP-OT8Ka_mbcx3rHpX8';
+
+// ============================================================
+// v5.3 — COBROS: col O (Modalidad de pago) y col P (Quién cobró)
+// Las dos columnas tienen validación con lista en el Sheet. Antes la app
+// mandaba "Transferencia"/"Efectivo" a O y la FECHA a P → la planilla las
+// rechazaba y el pago quedaba sin método. Ahora:
+//   - O recibe el método tal cual figura en la lista (Lemon, MP Butcher…).
+//     Los nombres viejos de la app se traducen solo si no hay ambigüedad
+//     (Efectivo → Efectivo pesos, Mercado Pago → MP Butcher).
+//     "Transferencia"/"Otro" no se traducen (pueden ser Lemon, MP o Alias).
+//   - P recibe QUIÉN COBRÓ (Camba, Polaco, Chino…). La fecha de cobro queda
+//     en la app (Firestore); la planilla no tiene columna para eso.
+//   - Si un valor no está en la lista, se saltea (no rompe el resto).
+// ============================================================
+var COL_METODO = 15;   // O
+var COL_COBRADOR = 16; // P
+var METODOS_VIEJOS = { 'efectivo': 'Efectivo pesos', 'mercado pago': 'MP Butcher' };
+
+function opcionesValidacion(hoja, col) {
+  var fila = Math.max(2, hoja.getLastRow());
+  var reglas = [hoja.getRange(fila, col).getDataValidation(), hoja.getRange(2, col).getDataValidation()];
+  for (var i = 0; i < reglas.length; i++) {
+    var r = reglas[i];
+    if (!r) continue;
+    var tipo = r.getCriteriaType();
+    var vals = r.getCriteriaValues();
+    if (tipo === SpreadsheetApp.DataValidationCriteria.VALUE_IN_LIST) return vals[0].map(String);
+    if (tipo === SpreadsheetApp.DataValidationCriteria.VALUE_IN_RANGE) {
+      return vals[0].getValues().map(function(x) { return String(x[0]).trim(); }).filter(String);
+    }
+  }
+  return null; // sin validación → acepta cualquier cosa
+}
+
+// Devuelve el valor tal cual está en la lista (respetando mayúsculas) o '' si no va.
+function valorPermitido(opciones, valor) {
+  var v = (valor || '').toString().trim();
+  if (!v) return '';
+  if (!opciones) return v;
+  var low = v.toLowerCase();
+  for (var i = 0; i < opciones.length; i++) if (opciones[i].toLowerCase() === low) return opciones[i];
+  return '';
+}
+
+function metodoParaSheet(opciones, metodo) {
+  var v = (metodo || '').toString().trim();
+  return valorPermitido(opciones, v) || valorPermitido(opciones, METODOS_VIEJOS[v.toLowerCase()] || '');
+}
+
+function opcionesCobro(hoja) {
+  return { metodos: opcionesValidacion(hoja, COL_METODO), cobradores: opcionesValidacion(hoja, COL_COBRADOR) };
+}
 
 function getButcherSpreadsheet() {
   return SpreadsheetApp.openById(SPREADSHEET_ID);
@@ -67,6 +121,7 @@ function doPost(e) {
       .setMimeType(ContentService.MimeType.JSON);
 
   } catch(err) {
+    try { LockService.getScriptLock().releaseLock(); } catch(e2) {}
     return ContentService
       .createTextOutput(JSON.stringify({ success: false, error: err.toString() }))
       .setMimeType(ContentService.MimeType.JSON);
@@ -79,6 +134,14 @@ function doGet(e) {
   if (action === 'ping') {
     return ContentService
       .createTextOutput(JSON.stringify({ success: true, message: 'The Butcher API v5 activa' }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+
+  if (action === 'getOpcionesCobro') {   // v5.3
+    var hojaOp = getButcherSpreadsheet().getSheetByName(HOJA_SALES);
+    var op = hojaOp ? opcionesCobro(hojaOp) : { metodos: null, cobradores: null };
+    return ContentService
+      .createTextOutput(JSON.stringify({ success: true, metodos: op.metodos, cobradores: op.cobradores }))
       .setMimeType(ContentService.MimeType.JSON);
   }
 
@@ -108,7 +171,7 @@ function doGet(e) {
         tipoEnvio: (row[8] || '').toString(),
         totalFinal: parseFloat(row[13]) || 0,
         metodoPago: (row[14] || '').toString(),
-        fechaPago: normalizarFechaParaButcher(row[15]),
+        cobrador: (row[15] || '').toString().trim(),
         estado: (row[16] || '').toString().trim() || 'Pendiente',
         itemsTexto: (row[18] || '').toString()
       });
@@ -148,7 +211,6 @@ function actualizarPago(data) {
   var fechaBuscada = (data.fecha || '').toString().trim();
   var nuevoEstado = data.estado || 'Pagado';
   var metodoPago = data.metodoPago || '';
-  var fechaPago = data.fechaPago || '';
   var sheetNumBuscado = parseInt(data.sheetNum) || 0;
 
   var ultimaFila = hoja.getLastRow();
@@ -222,13 +284,28 @@ function actualizarPago(data) {
     };
   }
 
+  var op = opcionesCobro(hoja);
+  var metodoSheet = metodoParaSheet(op.metodos, metodoPago);
+  var cobradorSheet = valorPermitido(op.cobradores, data.cobrador);
+  var avisos = [];
+  if (metodoPago && !metodoSheet) avisos.push('método "' + metodoPago + '" no está en la lista de la col O');
+  if (data.cobrador && !cobradorSheet) avisos.push('"' + data.cobrador + '" no está en la lista de quién cobró (col P)');
+
   hoja.getRange(filaEncontrada, 17).setValue(nuevoEstado);
-  if (metodoPago) hoja.getRange(filaEncontrada, 15).setValue(metodoPago);
-  if (fechaPago) hoja.getRange(filaEncontrada, 16).setValue(fechaPago);
+  if (nuevoEstado === 'Pendiente') {
+    // Revertir: limpia método y quién cobró
+    hoja.getRange(filaEncontrada, COL_METODO, 1, 2).clearContent();
+  } else {
+    if (metodoSheet) hoja.getRange(filaEncontrada, COL_METODO).setValue(metodoSheet);
+    if (cobradorSheet) hoja.getRange(filaEncontrada, COL_COBRADOR).setValue(cobradorSheet);
+  }
 
   return {
     success: true,
     message: 'Pago actualizado: ' + data.cliente + ' → ' + nuevoEstado + ' (fila ' + filaEncontrada + ')',
+    metodo: metodoSheet,
+    cobrador: cobradorSheet,
+    avisos: avisos,
     fila: filaEncontrada
   };
 }
@@ -274,7 +351,7 @@ function asegurarFormatoCondicional(hoja) {
 // Reconciliación masiva: recibe TODOS los pedidos cobrados de la app
 // (pagado/parcial) y actualiza en Sales las filas que sigan pendientes.
 // Match por sheetNum (col A) → fallback cliente+fecha.
-// data.cobros = [{ sheetNum, cliente, fecha, estado, metodoPago, fechaPago }]
+// data.cobros = [{ sheetNum, cliente, fecha, estado, metodoPago, cobrador }]
 // ============================================================
 function sincronizarCobros(data) {
   var ss = getButcherSpreadsheet();
@@ -296,6 +373,7 @@ function sincronizarCobros(data) {
   }
 
   var datos = hoja.getRange(2, 1, ultimaFila - 1, 19).getValues();
+  var op = opcionesCobro(hoja);
 
   var actualizados = 0, sinCambios = 0, noEncontrados = 0;
   var detalleNoEncontrados = [];
@@ -343,12 +421,16 @@ function sincronizarCobros(data) {
       hoja.getRange(fila, 17).setValue(estado);
       cambio = true;
     }
-    if (cob.metodoPago && (datos[idx][14] || '').toString().trim() !== cob.metodoPago) {
-      hoja.getRange(fila, 15).setValue(cob.metodoPago);
+    // Método y quién cobró: solo se completan si la celda está vacía
+    // (nunca se pisa lo que alguien cargó a mano en la planilla).
+    var metodoSheet = metodoParaSheet(op.metodos, cob.metodoPago);
+    if (metodoSheet && !(datos[idx][14] || '').toString().trim()) {
+      hoja.getRange(fila, COL_METODO).setValue(metodoSheet);
       cambio = true;
     }
-    if (cob.fechaPago && !(datos[idx][15] || '').toString().trim()) {
-      hoja.getRange(fila, 16).setValue(cob.fechaPago);
+    var cobradorSheet = valorPermitido(op.cobradores, cob.cobrador);
+    if (cobradorSheet && !(datos[idx][15] || '').toString().trim()) {
+      hoja.getRange(fila, COL_COBRADOR).setValue(cobradorSheet);
       cambio = true;
     }
     if (cambio) actualizados++; else sinCambios++;
@@ -408,8 +490,12 @@ function guardarPedido(pedido) {
     tipoEnvio = (pedido.direccion && pedido.direccion.trim() !== '') ? 'Delivery' : 'Retira';
   }
 
-  var confirmPago = pedido.estado === 'pagado' ? 'Pagado' : 'Pendiente';
-  var modalidadPago = pedido.metodoPago || '';
+  var confirmPago = pedido.estado === 'pagado' ? 'Pagado'
+                  : pedido.estado === 'parcial' ? 'Parcial'
+                  : 'Pendiente';
+  var opCobro = opcionesCobro(hoja);
+  var modalidadPago = metodoParaSheet(opCobro.metodos, pedido.metodoPago);
+  var quienCobro = valorPermitido(opCobro.cobradores, pedido.cobrador);
 
   var comentario = '';
   if (pedido.items && pedido.items.length > 0) {
@@ -441,7 +527,7 @@ function guardarPedido(pedido) {
     tipoEnvio, '',
     pedido.subtotalPedido || 0, pedido.descuentoMonto || 0,
     '', pedido.totalFinal || 0,
-    modalidadPago, '', confirmPago, '', comentario
+    modalidadPago, quienCobro, confirmPago, '', comentario
   ];
 
   hoja.getRange(filaDestino, 1, 1, 19).setValues([fila]);
@@ -559,7 +645,11 @@ function editarPedido(data) {
   var confirmPago = pedido.estado === 'pagado' ? 'Pagado'
                   : pedido.estado === 'parcial' ? 'Parcial'
                   : 'Pendiente';
-  var modalidadPago = pedido.metodoPago || '';
+  var filaActual = datos[filaEncontrada - 2];
+  var opCobro = opcionesCobro(hoja);
+  var modalidadPago = metodoParaSheet(opCobro.metodos, pedido.metodoPago) || valorPermitido(opCobro.metodos, filaActual[14]);
+  var quienCobro = valorPermitido(opCobro.cobradores, pedido.cobrador) || valorPermitido(opCobro.cobradores, filaActual[15]);
+  if (confirmPago === 'Pendiente') { modalidadPago = ''; quienCobro = ''; }
 
   var comentario = '';
   if (pedido.items && pedido.items.length > 0) {
@@ -600,7 +690,7 @@ function editarPedido(data) {
     '',
     pedido.totalFinal || 0,
     modalidadPago,
-    '',
+    quienCobro,
     confirmPago,
     '',
     comentario

@@ -385,14 +385,12 @@ input[readonly] { background: #f5f5f5; }
       <label>Monto cobrado (parcial)</label>
       <input type="number" id="cobroMontoParcial" step="0.01" min="0" placeholder="Ej: 25000">
     </div>
-    <label style="margin-bottom:8px;">Método de pago</label>
-    <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:16px;">
-      <button class="metodo-pago-btn" onclick="seleccionarMetodo(this, 'Transferencia')">💳 Transferencia</button>
-      <button class="metodo-pago-btn" onclick="seleccionarMetodo(this, 'Efectivo')">💵 Efectivo</button>
-      <button class="metodo-pago-btn" onclick="seleccionarMetodo(this, 'Mercado Pago')">📱 Mercado Pago</button>
-      <button class="metodo-pago-btn" onclick="seleccionarMetodo(this, 'Otro')">📝 Otro</button>
-    </div>
+    <label style="margin-bottom:8px;">¿Dónde entró la plata?</label>
+    <div id="cobroMetodosBtns" style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:16px;"></div>
     <input type="hidden" id="cobroMetodo" value="">
+    <label style="margin-bottom:8px;">¿Quién cobró?</label>
+    <div id="cobroCobradoresBtns" style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; margin-bottom:16px;"></div>
+    <input type="hidden" id="cobroCobrador" value="">
     <div class="form-row-full"><label>Fecha de cobro</label><input type="date" id="cobroFecha"></div>
     <div class="form-row-full"><label>Notas (opcional)</label><input type="text" id="cobroNotas" placeholder="Ej: pago entregado en mano"></div>
     <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:16px;">
@@ -695,6 +693,7 @@ async function iniciarApp() {
     if (productos.length === 0 || !config) renderSetup();
     else renderInicio();
     iniciarAutoSyncCobros();
+    cargarOpcionesCobro();
   } catch (err) {
     console.error('Error iniciando:', err);
     document.getElementById('app').innerHTML = `
@@ -768,7 +767,7 @@ async function enviarAGoogleSheets(pedido) {
  * CAMBIO 1: Actualizar estado de pago en Google Sheets
  * Envía acción 'actualizarPago' con el ID del pedido y el nuevo estado
  * ============================================================ */
-async function actualizarPagoEnSheets(pedido, nuevoEstado, metodoPago, fechaPago) {
+async function actualizarPagoEnSheets(pedido, nuevoEstado, metodoPago, fechaPago, cobrador) {
   const url = config && config.sheetsUrl;
   if (!url) return { success: false, error: 'Sin URL de Sheets' };
   const payload = JSON.stringify({
@@ -779,7 +778,8 @@ async function actualizarPagoEnSheets(pedido, nuevoEstado, metodoPago, fechaPago
     fecha: pedido.fecha,
     estado: nuevoEstado === 'pagado' ? 'Pagado' : nuevoEstado === 'parcial' ? 'Parcial' : 'Pendiente',
     metodoPago: metodoPago || '',
-    fechaPago: fechaPago || ''
+    cobrador: cobrador || ''
+    // fechaPago queda solo en la app: la col P de la planilla es "quién cobró"
   });
   try {
     const resp = await fetch(url, { method: 'POST', redirect: 'follow', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: payload });
@@ -789,6 +789,44 @@ async function actualizarPagoEnSheets(pedido, nuevoEstado, metodoPago, fechaPago
     try { await fetch(url, { method: 'POST', mode: 'no-cors', redirect: 'follow', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: payload }); return { success: true }; }
     catch(err2) { return { success: false, error: err2.message }; }
   }
+}
+
+/* ============================================================
+ * v5.3 — Opciones de cobro = listas de la planilla Sales
+ * col O (método) y col P (quién cobró). Se leen del Apps Script
+ * (?action=getOpcionesCobro); si falla, se usa la última guardada
+ * o esta lista por defecto.
+ * ============================================================ */
+const OPCIONES_COBRO_DEFAULT = {
+  metodos: ['Lemon', 'MP Butcher', 'Efectivo pesos', 'Alias camba', 'Tienda Nube', 'Tienda Nube (alias Ficha)', 'Canje', 'Regalo'],
+  cobradores: ['Camba', 'Polaco', 'Chino', 'Ficha', 'Repartidor', 'Nacho Bellotti', 'Toto']
+};
+const ICONO_METODO = { 'Lemon':'🍋', 'MP Butcher':'📱', 'Efectivo pesos':'💵', 'Alias camba':'💳', 'Tienda Nube':'🛒', 'Tienda Nube (alias Ficha)':'🛒', 'Canje':'🤝', 'Regalo':'🎁',
+  'Transferencia':'💳', 'Efectivo':'💵', 'Mercado Pago':'📱', 'Otro':'📝' };
+let opcionesCobro = (() => { try { return JSON.parse(localStorage.getItem('butcherOpcionesCobro')) || OPCIONES_COBRO_DEFAULT; } catch(e) { return OPCIONES_COBRO_DEFAULT; } })();
+async function cargarOpcionesCobro() {
+  if (!config || !config.sheetsUrl) return;
+  try {
+    const r = await fetch(config.sheetsUrl + '?action=getOpcionesCobro', { redirect: 'follow' });
+    const d = await r.json();
+    if (d && d.success && Array.isArray(d.metodos) && d.metodos.length && Array.isArray(d.cobradores) && d.cobradores.length) {
+      opcionesCobro = { metodos: d.metodos, cobradores: d.cobradores };
+      localStorage.setItem('butcherOpcionesCobro', JSON.stringify(opcionesCobro));
+    }
+  } catch(e) { /* se queda con la lista guardada */ }
+}
+function renderOpcionesCobro(pedido) {
+  const btn = (cls, fn, v, txt) => `<button type="button" class="${cls}" data-valor="${escapeHtml(v)}" onclick="${fn}(this)">${txt}</button>`;
+  document.getElementById('cobroMetodosBtns').innerHTML = opcionesCobro.metodos
+    .map(m => btn('metodo-pago-btn', 'seleccionarMetodo', m, (ICONO_METODO[m] || '💰') + ' ' + escapeHtml(m))).join('');
+  document.getElementById('cobroCobradoresBtns').innerHTML = opcionesCobro.cobradores
+    .map(c => btn('cobrador-btn metodo-pago-btn', 'seleccionarCobrador', c, escapeHtml(c))).join('');
+  document.getElementById('cobroMetodo').value = '';
+  document.getElementById('cobroCobrador').value = '';
+  // Sugerencia: quien vendió, si está en la lista de la planilla
+  const vend = ((pedido && pedido.vendedor) || '').toLowerCase();
+  const sug = Array.from(document.querySelectorAll('#cobroCobradoresBtns .cobrador-btn')).find(b => b.dataset.valor.toLowerCase() === vend);
+  if (sug) seleccionarCobrador(sug);
 }
 
 function getSheetsStatus() {
@@ -813,7 +851,7 @@ async function sincronizarCobrosConSheets(opts) {
       fecha: p.fecha,
       estado: p.estado,
       metodoPago: p.metodoPago || '',
-      fechaPago: p.fechaPago || ''
+      cobrador: p.cobrador || ''
     }));
   if (!cobros.length) { if (!silencioso) showToast('No hay cobros para sincronizar', false); return; }
 
@@ -2103,7 +2141,7 @@ async function generarResumen() {
     alias: config.alias, titular: config.titular, timestamp: new Date().toISOString()
   };
   if (estadoPedido === 'pagado') { abrirModalCobroNuevoPedido(pedido); return; }
-  pedido.estado = 'pendiente'; pedido.metodoPago = ''; pedido.fechaPago = ''; pedido.notasCobro = '';
+  pedido.estado = 'pendiente'; pedido.metodoPago = ''; pedido.cobrador = ''; pedido.fechaPago = ''; pedido.notasCobro = '';
   await guardarPedidoCompleto(pedido);
   sessionStorage.setItem('pedidoActual', JSON.stringify(pedido));
   renderResumen(pedido);
@@ -2850,7 +2888,8 @@ function pedidosCombinados() {
         tipoEnvio: s.tipoEnvio === 'Delivery' ? 'delivery' : (s.tipoEnvio === 'Retira' ? 'retiro' : ''),
         totalFinal: s.totalFinal,
         metodoPago: s.metodoPago,
-        fechaPago: s.fechaPago,
+        cobrador: s.cobrador || '',
+        fechaPago: '',
         estado: estLow === 'pagado' ? 'pagado' : (estLow === 'parcial' ? 'parcial' : 'pendiente'),
         montoParcial: estLow === 'pagado' ? s.totalFinal : 0,
         items: parseItemsSheet(s.itemsTexto),
@@ -3270,9 +3309,8 @@ function renderPedidoCard(p) {
     : p.tipoEnvio === 'retiro'
     ? `<div style="font-size:11px;color:#2e7d32;margin-top:3px;">🏪 Retiro</div>`
     : '';
-  const iconoMetodo = { 'Transferencia':'💳', 'Efectivo':'💵', 'Mercado Pago':'📱', 'Otro':'📝' };
   const metodoPagoTag = (est !== 'pendiente' && p.metodoPago)
-    ? `<div style="font-size:11px;color:#555;margin-top:3px;">${iconoMetodo[p.metodoPago]||'💰'} ${escapeHtml(p.metodoPago)}${p.fechaPago?` · ${formatFecha(p.fechaPago)}`:''}</div>`
+    ? `<div style="font-size:11px;color:#555;margin-top:3px;">${ICONO_METODO[p.metodoPago]||'💰'} ${escapeHtml(p.metodoPago)}${p.cobrador?` · cobró ${escapeHtml(p.cobrador)}`:''}${p.fechaPago?` · ${formatFecha(p.fechaPago)}`:''}</div>`
     : '';
   return `<div style="background:${c.bg};border-left:4px solid ${c.border};padding:12px;border-radius:8px;margin-bottom:10px;">
     <div style="display:flex;justify-content:space-between;align-items:start;gap:10px;margin-bottom:8px;">
@@ -3334,12 +3372,11 @@ function abrirModalCobroNuevoPedido(pedido) {
   document.getElementById('cobroFecha').valueAsDate = new Date();
   document.getElementById('cobroNotas').value = ''; document.getElementById('cobroMontoParcial').value = '';
   document.getElementById('cobroPedidoInfo').innerHTML = `<div style="font-weight:600;color:var(--navy);">${escapeHtml(pedido.cliente)}</div><div style="font-size:13px;color:#666;">${formatFecha(pedido.fecha)} · Total: $${formatNum(pedido.totalFinal)}</div>`;
-  document.querySelectorAll('.metodo-pago-btn').forEach(b => b.classList.remove('selected'));
+  renderOpcionesCobro(pedido);
   document.getElementById('cobroSeccionParcial').style.display = 'none';
   document.getElementById('cobroTipo').value = 'completo';
   document.querySelectorAll('.tipo-pago-btn').forEach(b => b.classList.remove('selected'));
   document.querySelector('.tipo-pago-btn[data-tipo="completo"]').classList.add('selected');
-  document.getElementById('cobroMetodo').value = '';
   document.getElementById('modalCobro').classList.add('active');
 }
 
@@ -3452,6 +3489,7 @@ async function guardarEdicionPedido() {
     timestamp: original.timestamp,
     estado: original.estado || 'pendiente',
     metodoPago: original.metodoPago || '',
+    cobrador: original.cobrador || '',
     fechaPago: original.fechaPago || '',
     montoParcial: original.montoParcial || 0,
     notasCobro: original.notasCobro || '',
@@ -3499,17 +3537,17 @@ function marcarPagado(id) {
   document.getElementById('cobroFecha').valueAsDate = new Date();
   document.getElementById('cobroNotas').value = ''; document.getElementById('cobroMontoParcial').value = '';
   document.getElementById('cobroPedidoInfo').innerHTML = `<div style="font-weight:600;color:var(--navy);">${escapeHtml(p.cliente)}</div><div style="font-size:13px;color:#666;">${formatFecha(p.fecha)} · Total: $${formatNum(p.totalFinal)}</div>`;
-  document.querySelectorAll('.metodo-pago-btn').forEach(b => b.classList.remove('selected'));
+  renderOpcionesCobro(p);
   document.getElementById('cobroSeccionParcial').style.display = 'none';
   document.getElementById('cobroTipo').value = 'completo';
   document.querySelectorAll('.tipo-pago-btn').forEach(b => b.classList.remove('selected'));
   document.querySelector('.tipo-pago-btn[data-tipo="completo"]').classList.add('selected');
-  document.getElementById('cobroMetodo').value = '';
   document.getElementById('modalCobro').classList.add('active');
 }
 
 function cerrarModalCobro() { document.getElementById('modalCobro').classList.remove('active'); pedidoIdCobro = null; if (pedidoNuevoPendiente) { pedidoNuevoPendiente = null; showToast('Pedido no guardado', false); } }
-function seleccionarMetodo(btn, met) { document.querySelectorAll('.metodo-pago-btn').forEach(b => b.classList.remove('selected')); btn.classList.add('selected'); document.getElementById('cobroMetodo').value = met; }
+function seleccionarMetodo(btn) { document.querySelectorAll('#cobroMetodosBtns .metodo-pago-btn').forEach(b => b.classList.remove('selected')); btn.classList.add('selected'); document.getElementById('cobroMetodo').value = btn.dataset.valor; }
+function seleccionarCobrador(btn) { document.querySelectorAll('#cobroCobradoresBtns .cobrador-btn').forEach(b => b.classList.remove('selected')); btn.classList.add('selected'); document.getElementById('cobroCobrador').value = btn.dataset.valor; }
 function toggleTipoPago(tipo) { document.getElementById('cobroTipo').value = tipo; document.getElementById('cobroSeccionParcial').style.display = tipo==='parcial'?'block':'none'; document.querySelectorAll('.tipo-pago-btn').forEach(b => b.classList.remove('selected')); document.querySelector('.tipo-pago-btn[data-tipo="'+tipo+'"]').classList.add('selected'); }
 
 async function confirmarCobro() {
@@ -3517,13 +3555,15 @@ async function confirmarCobro() {
   const fecha = document.getElementById('cobroFecha').value;
   const notas = document.getElementById('cobroNotas').value.trim();
   const tipo = document.getElementById('cobroTipo').value;
-  if (!metodo) { showToast('Elegí método de pago', true); return; }
+  const cobrador = document.getElementById('cobroCobrador').value;
+  if (!metodo) { showToast('Elegí dónde entró la plata', true); return; }
+  if (!cobrador) { showToast('Elegí quién cobró', true); return; }
 
   if (pedidoNuevoPendiente) {
     const ped = pedidoNuevoPendiente;
     if (tipo === 'parcial') { const m = parseFloat(document.getElementById('cobroMontoParcial').value); if (!m||m<=0||m>=ped.totalFinal) { showToast('Monto parcial inválido', true); return; } ped.estado = 'parcial'; ped.montoParcial = m; }
     else { ped.estado = 'pagado'; ped.montoParcial = ped.totalFinal; }
-    ped.metodoPago = metodo; ped.fechaPago = fecha; ped.notasCobro = notas;
+    ped.metodoPago = metodo; ped.cobrador = cobrador; ped.fechaPago = fecha; ped.notasCobro = notas;
     cerrarModalCobro(); pedidoNuevoPendiente = null;
     await guardarPedidoCompleto(ped);
     sessionStorage.setItem('pedidoActual', JSON.stringify(ped));
@@ -3533,7 +3573,7 @@ async function confirmarCobro() {
 
   if (!pedidoIdCobro) return;
   const ped = pedidos.find(p => p._id === pedidoIdCobro); if (!ped) return;
-  const upd = { metodoPago: metodo, fechaPago: fecha, notasCobro: notas };
+  const upd = { metodoPago: metodo, cobrador, fechaPago: fecha, notasCobro: notas };
   if (tipo === 'parcial') { const m = parseFloat(document.getElementById('cobroMontoParcial').value); if (!m||m<=0||m>=ped.totalFinal) { showToast('Monto inválido', true); return; } upd.estado = 'parcial'; upd.montoParcial = m; }
   else { upd.estado = 'pagado'; upd.montoParcial = ped.totalFinal; }
 
@@ -3546,8 +3586,10 @@ async function confirmarCobro() {
     // Sheets en background — no bloquea el cierre del modal
     if (config && config.sheetsUrl) {
       const pedActualizado = { ...ped, ...upd };
-      actualizarPagoEnSheets(pedActualizado, upd.estado, metodo, fecha).then(r => {
-        if (r && r.success) {
+      actualizarPagoEnSheets(pedActualizado, upd.estado, metodo, fecha, cobrador).then(r => {
+        if (r && r.success && r.avisos && r.avisos.length) {
+          showToast('⚠️ Sheets: ' + r.avisos.join(' · '), true);
+        } else if (r && r.success) {
           showToast(r.fila ? ('✅ Sheets actualizado (fila ' + r.fila + ')') : '✅ Sheets sincronizado', false, 'success');
         } else {
           showToast('⚠️ Sheets: ' + ((r && r.error) || 'sin confirmar'), true);
@@ -3561,7 +3603,7 @@ async function marcarPendiente(id) {
   if (!confirm('¿Revertir a pendiente?')) return;
   try {
     const { updateDoc, doc } = window.firebaseFns;
-    await updateDoc(doc(window.firebaseDB, 'pedidos', id), { estado: 'pendiente', metodoPago: '', fechaPago: '' });
+    await updateDoc(doc(window.firebaseDB, 'pedidos', id), { estado: 'pendiente', metodoPago: '', cobrador: '', fechaPago: '' });
     showToast('↩️ Revertido', false, 'success');
     // Sheets en background
     if (config && config.sheetsUrl) {
